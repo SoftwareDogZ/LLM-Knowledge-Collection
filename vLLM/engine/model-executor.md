@@ -31,3 +31,21 @@ llm = LLM(
 ```
 
 常用值还有单 worker 场景的 `uni`、用于已配置 Ray 环境的 `ray`，以及由外部启动器管理各 rank 的 `external_launcher`。并行规模由 tensor_parallel_size 等参数单独指定。[CLI 参数定义](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/engine/arg_utils.py#L1053)
+
+## 单机多卡时，execute_model RPC 发给谁？
+
+以 TP=4、PP=DP=PCP=1 为例。EngineCore 进程持有 MultiprocExecutor，后者初始化时创建 4 个常驻 WorkerProc 子进程。每个进程负责一个 rank，通常绑定一张卡。一次调度后，4 个进程都收到同一份调度指令，各自执行本 rank 的模型分片。
+
+```text
+EngineCore 进程
+  Scheduler → SchedulerOutput → MultiprocExecutor.execute_model()
+                                  └─ collective_rpc("execute_model", ...)
+                                      ↓ rpc_broadcast_mq
+                          ┌────────┬────────┬────────┐
+                        rank 0   rank 1   rank 2   rank 3
+                         NPU 0    NPU 1    NPU 2    NPU 3
+```
+
+1. EngineCore 调用 executor。collective_rpc 将方法名、参数和回复规则写入广播队列。non_block=True 时调用方拿到 Future，之后再取结果。[调用入口](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/engine/core.py#L601) · [广播与响应队列](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/executor/multiproc_executor.py#L340-L448)
+2. 每个子进程的 worker_busy_loop 从队列取消息。_execute_worker_rpc 用 getattr 找到 WorkerWrapperBase.execute_model，再由它转给平台 worker。在 Ascend 上，NPUWorker 调用本进程的 model_runner.execute_model。[接收和执行](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/executor/multiproc_executor.py#L1029-L1050) · [worker 包装层](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/worker/worker_base.py#L370-L375)
+3. 每个 worker 执行完方法后才检查是否需要回复。没有输出聚合器时，本例由 rank 0 通过响应队列回复。启用 KV 或 EC 输出聚合器时，executor 将 output_rank 设为 None，收集所有 rank 的回复并合并 connector 输出。排查单 rank 的 KV 加载时，即使该 rank 无需回复，也会执行自己的模型调用。[输出 rank 的选择](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/vllm/v1/executor/multiproc_executor.py#L541-L555)
